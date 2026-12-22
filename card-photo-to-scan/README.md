@@ -24,10 +24,10 @@ bun run preview   # 构建到 dist/ 并起本地服务 http://localhost:4173/
 
 ## 原理
 
-1. **粗定位**四角:DocAligner 模型(`docaligner.ts`,onnxruntime-web)。抗杂乱背景、光照不匀,但角点会偏(实测最多短边 1.5%)
-2. **精修**(`core.ts`):在每条粗边附近的窄带里找最强的「暗→亮」台阶,拟合直线求交点,反复几轮直到稳定。
+1. **粗定位**四角:DocAligner 模型(`shared/scan/detect.ts`,onnxruntime-web)。抗杂乱背景、光照不匀,但角点会偏(实测最多短边 1.5%)
+2. **精修**(`shared/scan/geometry.ts`):在每条粗边附近的窄带里找最强的「暗→亮」台阶,拟合直线求交点,反复几轮直到稳定。
    手拖某个角后只重算与它相邻的两条边,其余三个角不动
-3. 透视拉正(600dpi)→ 缩到 300dpi → 圆角外涂白、加浅灰边 → JPEG 质量 85
+3. 透视拉正(600dpi)→ 缩到 300dpi → 圆角外涂白、加浅灰边(`app.ts`)→ JPEG 质量 85
 4. 两张卡按 85.6 × 54 mm 嵌进 A4 页(`pdf.ts`,pdf-lib),整页白纸不存图,一份约 250~310 KB
 
 ## 已知局限
@@ -38,8 +38,8 @@ bun run preview   # 构建到 dist/ 并起本地服务 http://localhost:4173/
 
 ## 第三方
 
-`models/fastvit_t8.onnx` 来自 [DocsaidLab/DocAligner](https://github.com/DocsaidLab/DocAligner)
-(热力图模型 `fastvit_t8_h_e_bifpn_256_fp32`),Apache-2.0,许可证原文见 `models/DocAligner-LICENSE`。
+`shared/scan/models/fastvit_t8.onnx` 来自 [DocsaidLab/DocAligner](https://github.com/DocsaidLab/DocAligner)
+(热力图模型 `fastvit_t8_h_e_bifpn_256_fp32`),Apache-2.0,许可证原文见 `shared/scan/models/DocAligner-LICENSE`。
 
 ## 开发
 

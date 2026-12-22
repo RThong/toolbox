@@ -1,24 +1,13 @@
-// 不碰 DOM / Canvas:纯函数才能在 bun test 里直接测
+// 四角与透视:贴边、校验、旋转、拉正。不碰 DOM
+import type { Gray, Pixels, Pt } from '../image/pixels';
+import { percentile, solve } from './math';
 
-export type Pt = [number, number];
-export type Gray = { data: Float32Array; w: number; h: number };
-export type Pixels = { data: Uint8Array | Uint8ClampedArray; w: number; h: number; ch: 3 | 4 };
-
-export const CARD_MM: Pt = [85.6, 54];
-export const A4_MM: Pt = [210, 297];
-export const CORNER_MM = 3.18; // ID-1 标准圆角半径
-export const WARP_DPI = 600; // 先按 600dpi 拉正,再缩到输出 DPI,比直接出小图清楚
 export const OUT_DPI = 300; // 扫描仪默认档,实测最小字(约 1.5mm 高)仍清晰;600dpi 体积约 ×3
-export const QUALITY = 0.85; // JPEG 质量;300dpi 下 75→85 只多 ~80KB,取 85 给字边留余量
-export const CONTRAST = 1.08; // 略提对比度,更像扫描件
-export const SLOTS_TOP = [0.2, 0.55];
 
 const F = 2; // 精修时降采样倍数
 const K = 4; // 台阶两侧各取 K 像素求均值,平掉背景纹理
-const BAND = 0.06; // 精修搜索半宽(占画面短边比例);实测 DocAligner 粗定位最大偏差为短边 1.5%,留足余量
+export const BAND = 0.06; // 精修搜索半宽(占画面短边比例);实测 DocAligner 粗定位最大偏差为短边 1.5%,留足余量
 const SIGMA = 2;
-
-export const px = (mm: number, dpi: number) => Math.round((mm / 25.4) * dpi);
 
 export function grayHalf({ data, w, h, ch }: Pixels): Gray {
   const W = Math.floor(w / F);
@@ -66,9 +55,9 @@ export function step(a: number[]): number[] {
   return win.slice(K).map((v, i) => v - win[i]);
 }
 
-// 沿法线由外向内取一段亮度,最强的「暗→亮」台阶就是卡边。
+// 沿法线由外向内取一段亮度,最强的「暗→亮」台阶就是边。
 // 手拖后吸附也用最强:实测 128 次拖动(偏 8/20px、四个方向)失败 4 次,改取「离放下处最近的明显台阶」反而失败 24 次(背景纹理被当成边)
-function hit(img: Gray, p: Pt, inward: Pt, band: number): Pt {
+function hit(img: Gray, p: Pt, inward: Pt, band: number): { at: Pt; rise: number } {
   const clamp = (v: number, hi: number) => Math.min(Math.max(Math.round(v), 0), hi);
   const s = Array.from({ length: 2 * band }, (_, i) => i - band);
   const profile = s.map((t) => {
@@ -77,17 +66,10 @@ function hit(img: Gray, p: Pt, inward: Pt, band: number): Pt {
     return img.data[y * img.w + x];
   });
   const d = step(profile);
-  const at = s[d.indexOf(Math.max(...d)) + K];
+  const rise = Math.max(...d);
+  const t = s[d.indexOf(rise) + K];
 
-  return [p[0] + inward[0] * at, p[1] + inward[1] * at];
-}
-
-function percentile(a: number[], q: number): number {
-  const s = [...a].sort((x, y) => x - y);
-  const i = (q / 100) * (s.length - 1);
-  const lo = Math.floor(i);
-
-  return s[lo] + (s[Math.ceil(i)] - s[lo]) * (i - lo);
+  return { at: [p[0] + inward[0] * t, p[1] + inward[1] * t], rise };
 }
 
 export function fit(pts: Pt[]): Pt {
@@ -109,6 +91,21 @@ export function fit(pts: Pt[]): Pt {
   return line(trim(trim(trim(pts))));
 }
 
+// 只留最多点共线的那一组:边缘有一段出画时,那段的点全是噪点,可能占一半,fit 的逐轮剔除救不回来
+export function consensus(pts: Pt[]): Pt[] {
+  const TOL = 3; // 容许纸边轻微弯曲
+  const apart = Math.floor(pts.length / 6); // 两点太近,定出的直线方向不可信
+  let best: Pt[] = [];
+  for (let i = 0; i < pts.length; i++)
+    for (let j = i + apart; j < pts.length; j += 3) {
+      const [[v0, u0], [v1, u1]] = [pts[i], pts[j]];
+      const k = (u1 - u0) / (v1 - v0);
+      const near = pts.filter(([v, u]) => Math.abs(u - u0 - k * (v - v0)) <= TOL);
+      if (near.length > best.length) best = near;
+    }
+  return best;
+}
+
 // 竖边 x = a*y + c 与横边 y = d*x + e 的交点
 function meet([a, c]: Pt, [d, e]: Pt): Pt {
   const y = (d * c + e) / (1 - d * a);
@@ -117,10 +114,26 @@ function meet([a, c]: Pt, [d, e]: Pt): Pt {
 
 const dist = (p: Pt, q: Pt) => Math.hypot(p[0] - q[0], p[1] - q[1]);
 
-// 四边形长宽比与 ID-1(1.59)的相对偏差;超过 8% 多半是没找准边
-export function ratioOff(c: Pt[]): number {
-  const ratio = (dist(c[0], c[1]) + dist(c[3], c[2])) / (dist(c[0], c[3]) + dist(c[1], c[2]));
-  return Math.abs(ratio / (CARD_MM[0] / CARD_MM[1]) - 1);
+const aspect = (c: Pt[]) => (dist(c[0], c[1]) + dist(c[3], c[2])) / (dist(c[0], c[3]) + dist(c[1], c[2]));
+
+// 四边形长宽比与标准尺寸的相对偏差;偏差大多半是没找准边
+export const ratioOff = (c: Pt[], [w, h]: Pt): number => Math.abs(aspect(c) / (w / h) - 1);
+
+// 四边形在实物上的宽高比:把透视反推回去。斜拍约 45° 以上,竖纸在画面里会显得比高还宽,不能直接量边长
+// ponytail: 焦距按画面对角线的 0.8 倍估(手机主摄约 0.6,2 倍镜头约 1.2),只够分横竖;要精确比例得读 EXIF
+export function realAspect(c: Pt[], [w, h]: Pt): number {
+  const f = 0.8 * Math.hypot(w, h);
+  const [tl, tr, br, bl] = c.map(([x, y]) => [(x - w / 2) / f, (y - h / 2) / f, 1]);
+  const cross = (p: number[], q: number[]) => [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]];
+  const dot = (p: number[], q: number[]) => p.reduce((sum, v, i) => sum + v * q[i], 0);
+  // 以左上角的深度为 1,求右上、左下两角的深度,就能得到三角的空间位置
+  const diagonal = cross(tl, br);
+  const side = (p: number[], other: number[]) => {
+    const depth = dot(diagonal, other) / dot(cross(p, br), other);
+    return Math.hypot(...p.map((v, i) => depth * v - tl[i]));
+  };
+
+  return side(tr, bl) / side(bl, tr);
 }
 
 // 边 e(0 上 / 1 右 / 2 下 / 3 左):两端角下标、由外向内的法线、拟合时哪一维当自变量(横边 y=f(x),竖边 x=f(y))
@@ -139,16 +152,26 @@ const CORNER_EDGES = [
 ];
 
 // small:降采样坐标下的四角
-function edgeLine(img: Gray, small: Pt[], e: number): Pt {
-  const band = Math.floor(Math.min(img.w, img.h) * BAND);
+function edgeLine(img: Gray, small: Pt[], e: number, reach: number): Pt {
+  const band = Math.floor(Math.min(img.w, img.h) * reach);
   const [i, j, n, v] = EDGES[e];
   const [a, b] = [small[i], small[j]];
 
-  return fit(
-    Array.from({ length: 150 }, (_, t) => 0.15 + (0.7 * t) / 149)
-      .map((t) => hit(img, [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t], n, band))
-      .map((q): Pt => [q[v], q[1 - v]]),
-  );
+  const hits = Array.from({ length: 150 }, (_, t) => 0.15 + (0.7 * t) / 149)
+    .map((t) => hit(img, [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t], n, band))
+    .map(({ at, rise }) => ({ pt: [at[v], at[1 - v]] as Pt, rise }));
+  const pts = hits.map(({ pt }) => pt);
+  const size = v === 0 ? img.h : img.w;
+  const mayLeave = [a, b].some((p) => p[1 - v] < band || p[1 - v] > size - band);
+
+  if (!mayLeave) return fit(pts);
+
+  // 出画的那段没有边,找到的是纸面噪点,台阶弱得多,先滤掉;剩下的还不共线,就是整条边都不在画面里
+  const clear = percentile(hits.map(({ rise }) => rise), 95) * 0.3;
+  const strong = hits.filter(({ rise }) => rise >= clear).map(({ pt }) => pt);
+  const line = consensus(strong);
+  const found = strong.length >= pts.length * 0.2 && line.length >= strong.length * 0.6;
+  return found ? fit(line) : [NaN, NaN]; // NaN 过不了 validQuad,调用方会退回粗框或用户摆的位置
 }
 
 const toSmall = (c: Pt[]) => c.map(([x, y]): Pt => [x / F, y / F]);
@@ -159,68 +182,21 @@ function cornerAt(lines: Pt[], k: number): Pt {
   return [x * F, y * F];
 }
 
-// 四角顺序按照片里的位置(左上/右上/右下/左下,原图像素),与卡面朝向无关
-export function refine(img: Gray, rough: Pt[]): Pt[] {
+// 四角顺序按照片里的位置(左上/右上/右下/左下,原图像素),与内容朝向无关
+function refine(img: Gray, rough: Pt[], band = BAND): Pt[] {
   const small = toSmall(rough);
-  const lines = EDGES.map((_, e) => edgeLine(img, small, e));
+  const lines = EDGES.map((_, e) => edgeLine(img, small, e, band));
 
   return rough.map((_, k) => cornerAt(lines, k));
 }
 
 // 只重算角 k 相邻的两条边:用户已摆好的其余三个角不能被连带改动
-export function snapCorner(img: Gray, corners: Pt[], k: number): Pt[] {
+function snapCorner(img: Gray, corners: Pt[], k: number, band = BAND): Pt[] {
   const small = toSmall(corners);
   const lines: Pt[] = [];
-  CORNER_EDGES[k].forEach((e) => (lines[e] = edgeLine(img, small, e)));
+  CORNER_EDGES[k].forEach((e) => (lines[e] = edgeLine(img, small, e, band)));
 
   return corners.map((p, i) => (i === k ? cornerAt(lines, k) : p));
-}
-
-// DocAligner 热力图(1×4×H×W)→ 四角(0~1 归一化):每张图取 ≥0.3 的最大连通块质心,同官方 postprocess
-export function heatmapCorners(data: Float32Array, w: number, h: number): (Pt | null)[] {
-  return Array.from({ length: 4 }, (_, k) => {
-    const hm = data.subarray(k * w * h, (k + 1) * w * h);
-    const seen = new Uint8Array(w * h);
-    let best = { n: 0, sx: 0, sy: 0 };
-    for (let i = 0; i < w * h; i++) {
-      if (seen[i] || hm[i] < 0.3) continue;
-      const blob = { n: 0, sx: 0, sy: 0 };
-      const stack = [i];
-      seen[i] = 1;
-      while (stack.length) {
-        const j = stack.pop()!;
-        const [x, y] = [j % w, Math.floor(j / w)];
-        blob.n++;
-        blob.sx += x;
-        blob.sy += y;
-        const next = [x > 0 && j - 1, x < w - 1 && j + 1, y > 0 && j - w, y < h - 1 && j + w];
-        next.forEach((n) => {
-          if (n !== false && !seen[n] && hm[n] >= 0.3) {
-            seen[n] = 1;
-            stack.push(n);
-          }
-        });
-      }
-      if (blob.n > best.n) best = blob;
-    }
-    return best.n ? [(best.sx / best.n + 0.5) / w, (best.sy / best.n + 0.5) / h] : null;
-  });
-}
-
-function solve(A: number[][], b: number[]): number[] {
-  const M = A.map((row, i) => [...row, b[i]]);
-  const n = b.length;
-  for (let c = 0; c < n; c++) {
-    const p = M.reduce((best, row, r) => (r >= c && Math.abs(row[c]) > Math.abs(M[best][c]) ? r : best), c);
-    [M[c], M[p]] = [M[p], M[c]];
-    M.forEach((row, r) => {
-      if (r === c) return;
-      const f = row[c] / M[c][c];
-      M[r] = row.map((v, j) => v - f * M[c][j]);
-    });
-  }
-
-  return M.map((row, i) => row[n] / row[i]);
 }
 
 // 透视变换 8 系数:输出坐标 (x,y) → 输入坐标 (u,v)
@@ -236,16 +212,29 @@ export function homography(dst: Pt[], src: Pt[]): number[] {
   return solve(rows, src.flat());
 }
 
-export function warp(src: Pixels, corners: Pt[], w: number, h: number): Pixels {
+// 输出页上 (x,y) 处该往哪偏着取样;坐标和返回值都是占页宽 / 页高的比例,与分辨率无关
+export type Bend = { dx: (x: number, y: number) => number; dy: (x: number, y: number) => number };
+const INSET = 0.004; // 偏出纸外时改取纸边内侧约 1mm 的像素,免得带进桌面
+
+// missing:取样点落在照片外的像素记 1(没拍到的部分),值是最近的边缘像素
+export function warp(src: Pixels, corners: Pt[], w: number, h: number, bend?: Bend): Pixels & { missing: Uint8Array } {
   const [a, b, c, d, e, f, g, hh] = homography([[0, 0], [w, 0], [w, h], [0, h]], corners);
   const { data, w: sw, h: sh, ch } = src;
   const out = new Uint8ClampedArray(w * h * ch);
+  const missing = new Uint8Array(w * h);
   for (let y = 0; y < h; y++)
     for (let x = 0; x < w; x++) {
-      const [ox, oy] = [x + 0.5, y + 0.5];
+      let [ox, oy] = [x + 0.5, y + 0.5];
+      if (bend) {
+        const [nx, ny] = [ox / w, oy / h];
+        ox = Math.min(Math.max(nx + bend.dx(nx, ny), INSET), 1 - INSET) * w;
+        oy = Math.min(Math.max(ny + bend.dy(nx, ny), INSET), 1 - INSET) * h;
+      }
       const z = g * ox + hh * oy + 1;
-      const u = Math.min(Math.max((a * ox + b * oy + c) / z - 0.5, 0), sw - 1.001);
-      const v = Math.min(Math.max((d * ox + e * oy + f) / z - 0.5, 0), sh - 1.001);
+      const [ru, rv] = [(a * ox + b * oy + c) / z, (d * ox + e * oy + f) / z];
+      if (ru < 0 || rv < 0 || ru > sw || rv > sh) missing[y * w + x] = 1;
+      const u = Math.min(Math.max(ru - 0.5, 0), sw - 1.001);
+      const v = Math.min(Math.max(rv - 0.5, 0), sh - 1.001);
       const [x0, y0] = [Math.floor(u), Math.floor(v)];
       const [fx, fy] = [u - x0, v - y0];
       const i00 = (y0 * sw + x0) * ch;
@@ -259,7 +248,7 @@ export function warp(src: Pixels, corners: Pt[], w: number, h: number): Pixels {
       }
     }
 
-  return { data: out, w, h, ch };
+  return { data: out, w, h, ch, missing };
 }
 
 // 反复精修直到四角稳定:粗框偏得超出搜索窗时(如手拖偏 100px+),单轮只能拉回一部分,
@@ -275,12 +264,14 @@ function untilStable(once: (c: Pt[]) => Pt[], start: Pt[]): Pt[] {
   return cur;
 }
 
-export const refineStable = (img: Gray, rough: Pt[]) => untilStable((c) => refine(img, c), rough);
-export const snapCornerStable = (img: Gray, corners: Pt[], k: number) => untilStable((c) => snapCorner(img, c, k), corners);
+export const refineStable = (img: Gray, rough: Pt[], band = BAND) => untilStable((c) => refine(img, c, band), rough);
+export const snapCornerStable = (img: Gray, corners: Pt[], k: number, band = BAND) =>
+  untilStable((c) => snapCorner(img, c, k, band), corners);
 
 // 精修结果能不能用:角点重合、拖成细条时直线拟合会退化成 NaN 或自相交,那时应保留用户原来的角点
+export const SLACK = 0.05; // 角点最多出画多少(占画面边长比例)
 export function validQuad(c: Pt[], w: number, h: number): boolean {
-  const inRange = c.every(([x, y]) => Number.isFinite(x) && Number.isFinite(y) && x > -0.05 * w && x < 1.05 * w && y > -0.05 * h && y < 1.05 * h);
+  const inRange = c.every(([x, y]) => Number.isFinite(x) && Number.isFinite(y) && x > -SLACK * w && x < (1 + SLACK) * w && y > -SLACK * h && y < (1 + SLACK) * h);
   const cross = c.map((p, i) => {
     const [q, r] = [c[(i + 1) % 4], c[(i + 2) % 4]];
     return (q[0] - p[0]) * (r[1] - q[1]) - (q[1] - p[1]) * (r[0] - q[0]);
@@ -291,5 +282,5 @@ export function validQuad(c: Pt[], w: number, h: number): boolean {
   return inRange && convex && minSide > 0.02 * Math.min(w, h);
 }
 
-// 卡片在照片里竖放或倒放时,把照片位置顺序的四角转成卡面顺序:每转一次,卡面顺时针转 90°
+// 拍摄对象在照片里横放或倒放时,把照片位置顺序的四角转成内容顺序:每转一次,内容顺时针转 90°
 export const turned = (c: Pt[], t: number): Pt[] => c.map((_, i) => c[(i - (t % 4) + 4) % 4]);

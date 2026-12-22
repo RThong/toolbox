@@ -1,0 +1,7 @@
+/* 文件铺满整张纸 */
+.slot {
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  border-radius: 0; /* Safari 的按钮自带圆角 */
+}
